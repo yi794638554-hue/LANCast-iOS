@@ -5,7 +5,7 @@ import Combine
 /// 局域网投屏接收端。
 ///
 /// 与 Android 版 `com.dsh.cast` 使用同一套 DSHC/1 协议：
-/// - UDP 5001：收到以 `DSHC/1` 开头的发现包后，回 `DSHC/1 5000`
+/// - UDP 5001（同时兼容 UDP 5000 探测）：收到以 `DSHC/1` 开头的发现包后，回 `DSHC/1 5000`
 /// - TCP 5000：客户端先发一行 `DSHC/1 ...\n`，服务端回 `OK 1\n`
 /// - 之后是帧：[UInt32 大端长度][UInt8 类型][长度-1 字节负载]
 ///   - 0 = 文本配置 `w=720;h=1280;fps=30`
@@ -27,6 +27,7 @@ final class CastServer: ObservableObject {
     private let logLock = NSLock()
     private var videoListener: NWListener?
     private var discoveryListener: NWListener?
+    private var discoveryAliasListener: NWListener?
     private var session: ClientSession?
 
     private static let timeFormatter: DateFormatter = {
@@ -76,13 +77,23 @@ final class CastServer: ObservableObject {
                 }
             }
 
+            // 兼容：有些发送端直接向 UDP 5000 探测，这里同样应答（5000 端口 TCP/UDP 不冲突）。
+            let udpAliasParams = NWParameters.udp
+            udpAliasParams.allowLocalEndpointReuse = true
+            let udpAlias = try? NWListener(using: udpAliasParams, on: NWEndpoint.Port(rawValue: Self.videoPort)!)
+            udpAlias?.newConnectionHandler = { [weak self] connection in
+                self?.answerDiscovery(connection)
+            }
+
             videoListener = tcp
             discoveryListener = udp
+            discoveryAliasListener = udpAlias
             tcp.start(queue: queue)
             udp.start(queue: queue)
+            udpAlias?.start(queue: queue)
 
             isRunning = true
-            localAddress = Self.localIPv4() ?? localAddress
+            if let ip = Self.localIPv4() { localAddress = ip }
             setStatus("等待设备连接…")
         } catch {
             fail("启动失败: \(error.localizedDescription)")
@@ -94,13 +105,21 @@ final class CastServer: ObservableObject {
         session = nil
         videoListener?.cancel()
         discoveryListener?.cancel()
+        discoveryAliasListener?.cancel()
         videoListener = nil
         discoveryListener = nil
+        discoveryAliasListener = nil
         player.reset()
         isRunning = false
         connectedPeer = nil
         setStatus("已停止")
         log("服务已停止")
+    }
+
+    /// 重新读取本机局域网 IP（从后台回到前台、网络切换后调用）。
+    func refreshLocalAddress() {
+        guard let ip = Self.localIPv4() else { return }
+        DispatchQueue.main.async { [weak self] in self?.localAddress = ip }
     }
 
     // MARK: - UDP 发现
@@ -176,8 +195,10 @@ final class CastServer: ObservableObject {
         }
         videoListener?.cancel()
         discoveryListener?.cancel()
+        discoveryAliasListener?.cancel()
         videoListener = nil
         discoveryListener = nil
+        discoveryAliasListener = nil
     }
 
     private func log(_ line: String) {
@@ -203,30 +224,46 @@ final class CastServer: ObservableObject {
         return text
     }
 
+    /// 获取本机局域网 IPv4 地址（与安卓端一致：遍历所有已启用网卡，不再写死 `en0`）。
+    /// iOS 不保证 Wi-Fi 网卡一定叫 `en0`，之前写死会导致显示的 IP 和实际局域网不一致或取不到。
+    /// 规则：只取已启用、非回环的 IPv4，排除 127.x、169.254.x（未拿到 DHCP 的链路本地地址）和
+    /// VPN/虚拟网卡；有 en0 优先用 en0，否则用其他物理网卡（如 en1）。
     static func localIPv4() -> String? {
-        var result: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return nil }
-        var pointer = ifaddr
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(first) }
+
+        var wifi: String?
+        var fallback: String?
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
         while let current = pointer {
             defer { pointer = current.pointee.ifa_next }
             let interface = current.pointee
-            guard let address = interface.ifa_addr else { continue }
-            guard address.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let name = String(cString: interface.ifa_name)
-            guard name == "en0" else { continue }
+
+            let flags = interface.ifa_flags
+            guard (flags & UInt32(IFF_UP)) != 0, (flags & UInt32(IFF_LOOPBACK)) == 0 else { continue }
+            guard let address = interface.ifa_addr,
+                  address.pointee.sa_family == UInt8(AF_INET) else { continue }
+
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let length = socklen_t(address.pointee.sa_len)
             guard getnameinfo(address, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else {
                 continue
             }
-            result = String(cString: host)
-            break
+            let ip = String(cString: host)
+            guard !ip.isEmpty, ip != "0.0.0.0",
+                  !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") else { continue }
+
+            let name = String(cString: interface.ifa_name)
+            if name == "en0" {
+                if wifi == nil { wifi = ip }
+                continue
+            }
+            let virtualPrefixes = ["utun", "ppp", "ipsec", "awdl", "llw", "anpi", "bridge", "ap", "gif", "stf", "vmenet"]
+            if virtualPrefixes.contains(where: { name.hasPrefix($0) }) { continue }
+            if fallback == nil { fallback = ip }
         }
-        if let ifaddr = ifaddr {
-            freeifaddrs(ifaddr)
-        }
-        return result
+        return wifi ?? fallback
     }
 }
 

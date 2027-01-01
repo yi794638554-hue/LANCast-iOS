@@ -54,9 +54,9 @@ struct ContentView: View {
     private var footer: some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
-                Label(server.localAddress, systemImage: "wifi")
+                Label("本机地址：\(server.localAddress)", systemImage: "wifi")
                 Spacer()
-                Text("TCP 5000 · UDP 5001")
+                Text("端口 \(Int(CastServer.videoPort))")
             }
             .font(.caption)
             .foregroundColor(.secondary)
